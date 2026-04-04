@@ -23,7 +23,14 @@ from federated.standard import StandardFLRunner
 from models.cnn import SimpleCNN
 from utils.io import ensure_dir
 from utils.metrics import records_to_frame, save_method_metrics, summary_table
-from utils.plotting import ablation_plots, core_comparison_plots, system_behavior_plots, tradeoff_plots
+from utils.plotting import (
+    ablation_plots,
+    core_comparison_plots,
+    quorum_comparison_plots,
+    quorum_run_plots,
+    system_behavior_plots,
+    tradeoff_plots,
+)
 from utils.seed import set_seed
 
 
@@ -54,11 +61,22 @@ def create_model_factory(in_channels: int):
     return factory
 
 
-def run_all_methods(mode: str, seed: int = 42, rounds_override: int | None = None):
+def run_all_methods(
+    mode: str,
+    seed: int = 42,
+    rounds_override: int | None = None,
+    quorum_count_override: int | None = None,
+    quorum_ratio_override: float | None = None,
+):
     set_seed(seed)
     config = get_mode_config(mode)
     if rounds_override is not None and rounds_override > 0:
         config.rounds = rounds_override
+    if quorum_ratio_override is not None:
+        config.quorum_ratio = quorum_ratio_override
+        config.quorum_count = None
+    if quorum_count_override is not None:
+        config.quorum_count = quorum_count_override
     out_dir = ensure_dir(RESULTS_ROOT / mode)
 
     train_ds, test_ds, in_ch = load_dataset(config.dataset)
@@ -97,7 +115,33 @@ def run_all_methods(mode: str, seed: int = 42, rounds_override: int | None = Non
             torch_device=torch_device,
             clusters=clusters,
         ),
-        QuorumStreamingRunner(
+    ]
+
+    all_records: List[RoundRecord] = []
+    metrics_by_method: Dict[str, pd.DataFrame] = {}
+    for runner in runners:
+        records = runner.run()
+        all_records.extend(records)
+        metrics_path = save_method_metrics(records, out_dir, runner.method_name)
+        print(f"Saved metrics for {runner.method_name}: {metrics_path}")
+        metrics_by_method[runner.method_name] = records_to_frame(records)
+
+    if mode == "toy":
+        quorum_metrics, baseline_records = run_toy_quorum_sweep(
+            base_config=config,
+            model_factory=model_factory,
+            devices=devices,
+            test_loader=test_loader,
+            torch_device=torch_device,
+            clusters=clusters,
+            shortcuts=shortcuts,
+            out_dir=out_dir,
+        )
+        if "4" in quorum_metrics:
+            metrics_by_method["quorum_streaming"] = quorum_metrics["4"]
+        all_records.extend(baseline_records)
+    else:
+        runner = QuorumStreamingRunner(
             method_name="quorum_streaming",
             model_factory=model_factory,
             config=copy.deepcopy(config),
@@ -106,12 +150,7 @@ def run_all_methods(mode: str, seed: int = 42, rounds_override: int | None = Non
             torch_device=torch_device,
             clusters=clusters,
             shortcuts=shortcuts,
-        ),
-    ]
-
-    all_records: List[RoundRecord] = []
-    metrics_by_method: Dict[str, pd.DataFrame] = {}
-    for runner in runners:
+        )
         records = runner.run()
         all_records.extend(records)
         metrics_path = save_method_metrics(records, out_dir, runner.method_name)
@@ -135,6 +174,64 @@ def run_all_methods(mode: str, seed: int = 42, rounds_override: int | None = Non
     for p in core_paths + behavior_paths + tradeoff_paths + ablation_paths:
         print(f"  - {p}")
     print(f"Saved summary table: {summary_path}")
+
+
+def run_toy_quorum_sweep(
+    base_config,
+    model_factory,
+    devices,
+    test_loader,
+    torch_device,
+    clusters,
+    shortcuts,
+    out_dir: Path,
+)-> tuple[Dict[str, pd.DataFrame], List[RoundRecord]]:
+    quorum_values = [4, 6, 8]
+    metrics_by_quorum: Dict[str, pd.DataFrame] = {}
+    baseline_records: List[RoundRecord] = []
+    summary_rows = []
+    for quorum in quorum_values:
+        print(f"Running quorum experiment: quorum = {quorum}")
+        cfg = copy.deepcopy(base_config)
+        cfg.quorum_count = quorum
+        runner = QuorumStreamingRunner(
+            method_name=f"quorum_streaming_q{quorum}",
+            model_factory=model_factory,
+            config=cfg,
+            devices=devices,
+            test_loader=test_loader,
+            torch_device=torch_device,
+            clusters=clusters,
+            shortcuts=shortcuts,
+        )
+        records = runner.run()
+        if quorum == 4:
+            baseline_records = records
+        q_dir = ensure_dir(out_dir / f"quorum_{quorum}")
+        metrics_df = records_to_frame(records)
+        metrics_df.to_csv(q_dir / "metrics.csv", index=False)
+        quorum_run_plots(metrics_df, q_dir, label=f"Quorum {quorum}")
+        metrics_by_quorum[str(quorum)] = metrics_df
+        summary_rows.append(
+            {
+                "quorum": quorum,
+                "final_accuracy": float(metrics_df["accuracy"].iloc[-1]),
+                "avg_latency": float(metrics_df["round_latency_sec"].mean()),
+                "total_comm": float(metrics_df["communication_mb"].sum()),
+            }
+        )
+
+    comparison_df = pd.DataFrame(summary_rows).sort_values("quorum")
+    comparison_path = out_dir / "quorum_comparison.csv"
+    comparison_df.to_csv(comparison_path, index=False)
+    print("\nquorum | final_accuracy | avg_latency | total_comm")
+    for row in comparison_df.itertuples(index=False):
+        print(f"{row.quorum:>6} | {row.final_accuracy:.4f} | {row.avg_latency:.4f} | {row.total_comm:.4f}")
+    print(f"Saved quorum comparison table: {comparison_path}")
+    comparison_plots = quorum_comparison_plots(metrics_by_quorum, out_dir)
+    for p in comparison_plots:
+        print(f"  - {p}")
+    return metrics_by_quorum, baseline_records
 
 
 def run_ablation_latency(devices, clusters, config):
@@ -183,9 +280,17 @@ def parse_args():
     parser.add_argument("--mode", type=str, default="toy", choices=["toy", "full"], help="Dataset/scale mode")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--rounds", type=int, default=None, help="Optional override for number of rounds")
+    parser.add_argument("--quorum-count", type=int, default=None, help="Optional absolute quorum size override")
+    parser.add_argument("--quorum-ratio", type=float, default=None, help="Optional quorum ratio override (0, 1]")
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
-    run_all_methods(args.mode, seed=args.seed, rounds_override=args.rounds)
+    run_all_methods(
+        args.mode,
+        seed=args.seed,
+        rounds_override=args.rounds,
+        quorum_count_override=args.quorum_count,
+        quorum_ratio_override=args.quorum_ratio,
+    )

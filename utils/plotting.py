@@ -114,3 +114,73 @@ def ablation_plots(quorum_df: pd.DataFrame, cluster_df: pd.DataFrame, output_dir
     files.append(p)
 
     return files
+
+
+def quorum_run_plots(metrics_df: pd.DataFrame, output_dir: Path, label: str) -> List[Path]:
+    files: List[Path] = []
+    for y, name, ylabel in [
+        ("accuracy", "accuracy_vs_rounds.png", "Accuracy"),
+        ("round_latency_sec", "latency_vs_rounds.png", "Latency (sec)"),
+        ("communication_mb", "communication_vs_rounds.png", "Communication (MB)"),
+    ]:
+        fig, ax = plt.subplots(figsize=(9, 5))
+        sns.lineplot(data=metrics_df, x="round_idx", y=y, marker="o", ax=ax)
+        ax.set_xlabel("Round")
+        ax.set_ylabel(ylabel)
+        ax.set_title(f"{label}: {ylabel} by Round")
+        p = output_dir / name
+        _save(fig, p)
+        files.append(p)
+    return files
+
+
+def quorum_comparison_plots(metrics_by_quorum: Dict[str, pd.DataFrame], output_dir: Path) -> List[Path]:
+    files: List[Path] = []
+    tagged = []
+    for quorum_label, df in metrics_by_quorum.items():
+        copy_df = df.copy()
+        copy_df["quorum"] = quorum_label
+        tagged.append(copy_df)
+    concat = pd.concat(tagged, ignore_index=True)
+
+    for y, name, ylabel in [
+        ("accuracy", "quorum_accuracy_vs_rounds.png", "Accuracy"),
+        ("round_latency_sec", "quorum_latency_vs_rounds.png", "Latency (sec)"),
+        ("communication_mb", "quorum_communication_vs_rounds.png", "Communication (MB)"),
+    ]:
+        fig, ax = plt.subplots(figsize=(9, 5))
+        sns.lineplot(data=concat, x="round_idx", y=y, hue="quorum", marker="o", ax=ax)
+        ax.set_xlabel("Round")
+        ax.set_ylabel(ylabel)
+        p = output_dir / name
+        _save(fig, p)
+        files.append(p)
+
+    fig, ax = plt.subplots(figsize=(8, 5))
+    sns.scatterplot(data=concat, x="round_latency_sec", y="accuracy", hue="quorum", style="quorum", ax=ax)
+    ax.set_xlabel("Latency (sec)")
+    ax.set_ylabel("Accuracy")
+    p = output_dir / "quorum_accuracy_vs_latency.png"
+    _save(fig, p)
+    files.append(p)
+
+    summary_rows = []
+    for quorum_label, df in metrics_by_quorum.items():
+        summary_rows.append(
+            {
+                "quorum": quorum_label,
+                "final_accuracy": float(df["accuracy"].iloc[-1]),
+                "avg_latency": float(df["round_latency_sec"].mean()),
+            }
+        )
+    summary_df = pd.DataFrame(summary_rows)
+    melted = summary_df.melt(id_vars=["quorum"], value_vars=["final_accuracy", "avg_latency"], var_name="metric", value_name="value")
+    fig, ax = plt.subplots(figsize=(9, 5))
+    sns.barplot(data=melted, x="quorum", y="value", hue="metric", ax=ax)
+    ax.set_xlabel("Quorum Size")
+    ax.set_ylabel("Value")
+    p = output_dir / "quorum_size_tradeoff.png"
+    _save(fig, p)
+    files.append(p)
+
+    return files

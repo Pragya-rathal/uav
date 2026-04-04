@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 
 @dataclass
@@ -19,6 +20,7 @@ class ModeConfig:
     shortcut_links: int
     train_batches_per_epoch: int
     test_batch_size: int = 256
+    quorum_count: Optional[int] = None
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
