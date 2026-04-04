@@ -59,7 +59,7 @@ class QuorumStreamingRunner(FederatedRunnerBase):
             member_results.append((finish_time, st, loss))
 
         member_results.sort(key=lambda x: x[0])
-        quorum_target = max(1, int(np.ceil(self.config.quorum_ratio * len(cluster.members))))
+        quorum_target = self._resolve_quorum_target(len(cluster.members))
         timeout = self.config.quorum_timeout
 
         streamed: List[Tuple[Dict[str, torch.Tensor], float]] = []
@@ -88,6 +88,11 @@ class QuorumStreamingRunner(FederatedRunnerBase):
         uplink_delay = 0.15
         cluster_finish = stop_time + aggregation_delay + uplink_delay
         return cluster_update, float(np.mean(losses)), cluster_finish, len(streamed), quorum_target
+
+    def _resolve_quorum_target(self, cluster_size: int) -> int:
+        if self.config.quorum_count is not None:
+            return max(1, min(cluster_size, int(self.config.quorum_count)))
+        return max(1, min(cluster_size, int(np.ceil(self.config.quorum_ratio * cluster_size))))
 
     def run(self) -> List[RoundRecord]:
         records: List[RoundRecord] = []
@@ -140,9 +145,15 @@ class QuorumStreamingRunner(FederatedRunnerBase):
                     cluster_latencies=list(cluster_finish_times.values()),
                 )
             )
+            quorum_descriptor = (
+                f"count={self.config.quorum_count}"
+                if self.config.quorum_count is not None
+                else f"ratio={self.config.quorum_ratio:.2f}"
+            )
             print(
-                f"[{self.method_name}] round={rnd:03d} acc={acc:.4f} "
-                f"lat(p75)={async_latency:.2f}s participants={int(sum(cluster_sizes.values()))}"
+                f"[{self.method_name}] {quorum_descriptor} "
+                f"Round {rnd}: acc={acc:.4f}, latency={async_latency:.2f}s, "
+                f"participants={int(sum(cluster_sizes.values()))}"
             )
 
         return records
